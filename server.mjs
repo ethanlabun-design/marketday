@@ -10,6 +10,7 @@ const DATA_FILE = resolve(process.env.STOCK_TICKER_DATA || './data/rooms.json');
 const ROOM_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const ROLL_CHOICES = [1, 3, 5, 7, 10, 20];
 const ROUND_CHOICES = [12, 20, 30];
+const ROLL_COOLDOWN_MS = 900;
 const html = await readFile(new URL('./index.html', import.meta.url));
 const httpServer = http.createServer((req, res) => {
   const apiMatch = req.url?.match(/^\/api\/rooms\/(\d{6})$/);
@@ -621,6 +622,10 @@ function roll(ws, m) {
   if (room.phase !== 'playing') return error(ws, 'The market is not taking rolls right now.');
   const currentPlayer = room.players[room.turn];
   if (currentPlayer?.id !== player.id && !(player.id === room.hostId && currentPlayer && !currentPlayer.online)) return error(ws, 'Wait for your turn.');
+  // One roll per click: ignore repeat taps that arrive while the last dice are still landing.
+  const now = Date.now();
+  if (now - (room.lastRollAt || 0) < ROLL_COOLDOWN_MS) return;
+  room.lastRollAt = now;
   resolveRoll(room, player);
 }
 function netWorth(p, room) { return p.cash + p.shares.reduce((sum, count, i) => sum + count * room.prices[i], 0) - (p.shorts || []).reduce((sum,count,i)=>sum+count*room.prices[i],0) - (p.loanBalance || 0) + (p.options || []).reduce((sum,option)=>sum+optionIntrinsic(option,room.prices),0) + (p.etfShares||[]).reduce((sum,count,i)=>sum+count*etfPrices(room)[i],0); }
