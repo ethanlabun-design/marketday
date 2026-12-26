@@ -5,12 +5,14 @@ import { randomUUID, randomInt } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const port = Number(process.env.PORT || 3000);
-const BUILD = '2026.12.08.01';
+const BUILD = '2026.12.25.01';
 const DATA_FILE = resolve(process.env.STOCK_TICKER_DATA || './data/rooms.json');
 const ROOM_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const ROLL_CHOICES = [1, 3, 5, 7, 10, 20];
 const ROUND_CHOICES = [12, 20, 30];
 const ROLL_COOLDOWN_MS = 900;
+const DROP_GRACE_MS = 30000;   // a refresh or a lost signal keeps your place this long before a round may start without you
+const MAX_ORDER = 1000000;   // "Max" and "Sell all" must fit in one order, also after splits
 const html = await readFile(new URL('./index.html', import.meta.url));
 const httpServer = http.createServer((req, res) => {
   const apiMatch = req.url?.match(/^\/api\/rooms\/(\d{6})$/);
@@ -56,7 +58,7 @@ async function loadRooms() {
     const cutoff = Date.now() - ROOM_RETENTION_MS;
     for (const room of Array.isArray(saved) ? saved : []) {
       if (!/^\d{6}$/.test(room.code || '') || !Array.isArray(room.players) || (room.lastActivity || 0) < cutoff) continue;
-      room.players = room.players.filter(p => p && p.id && typeof p.name === 'string').slice(0, 6).map(p => ({ ...p, socket: null, online: false, isBot: !!p.isBot, shorts: Array.isArray(p.shorts) ? p.shorts : Array(6).fill(0), shortProceeds: Array.isArray(p.shortProceeds) ? p.shortProceeds : Array(6).fill(0), shareBasis: Array.isArray(p.shareBasis) ? p.shareBasis : (p.shares || Array(6).fill(0)).map((count,i)=>count*(room.prices?.[i]||100)), assetRealized: Array.isArray(p.assetRealized) ? p.assetRealized : Array(6).fill(0), options: Array.isArray(p.options) ? p.options : [], loanBalance: Number(p.loanBalance) || 0, loanCount: Number(p.loanCount) || 0 }));
+      room.players = room.players.filter(p => p && p.id && typeof p.name === 'string').slice(0, 6).map(p => ({ ...p, socket: null, online: false, droppedAt: Date.now(), isBot: !!p.isBot, shorts: Array.isArray(p.shorts) ? p.shorts : Array(6).fill(0), shortProceeds: Array.isArray(p.shortProceeds) ? p.shortProceeds : Array(6).fill(0), shareBasis: Array.isArray(p.shareBasis) ? p.shareBasis : (p.shares || Array(6).fill(0)).map((count,i)=>count*(room.prices?.[i]||100)), assetRealized: Array.isArray(p.assetRealized) ? p.assetRealized : Array(6).fill(0), options: Array.isArray(p.options) ? p.options : [], loanBalance: Number(p.loanBalance) || 0, loanCount: Number(p.loanCount) || 0 }));
       room.max = ROUND_CHOICES.includes(room.max) ? room.max : 12;
       room.prices = Array.isArray(room.prices) && room.prices.length === 6 ? room.prices : Array(6).fill(100);
       room.lastMoves = Array.isArray(room.lastMoves) && room.lastMoves.length === 6 ? room.lastMoves : Array(6).fill(0);
@@ -96,7 +98,44 @@ function activity(room, entry) {
   room.activity.unshift({ id: randomUUID(), signature, at: Date.now(), round: room.round, ...entry });
   room.activity = room.activity.slice(0,250);
 }
-function roundValues(room) { room.roundStartValues = Object.fromEntries(room.players.map(p=>[p.id,portfolioValue(p,room)])); }
+// What really happened to each sector. The price history alone lies: a crash (reset to $1.00) looks like a jump up and a split like a fall.
+function freshStats() { return { splits: Array(6).fill(0), crashes: Array(6).fill(0), crashRound: Array(6).fill(0), swing: null }; }
+function track(p) { return p.track ||= { bought: Array(6).fill(0), crashes: 0, splits: 0, bestRound: 0, places: [], allSix: false, broke: false }; }
+function trackRound(room) {
+  const ranked = [...room.players].sort((a, b) => portfolioValue(b, room) - portfolioValue(a, room));
+  for (const p of room.players) { const t = track(p); t.places.push(ranked.indexOf(p) + 1); t.bestRound = Math.max(t.bestRound, portfolioValue(p, room) - (room.roundStartValues?.[p.id] ?? portfolioValue(p, room))); if (p.shares.every(n => n > 0)) t.allSix = true; if (p.cash < 10000 && isInvested(p)) t.broke = true; }
+}
+// Earned at the closing bell. The screen shows the names and pictures; here are only the rules.
+function accomplishments(room) {
+  if (room.round < 3) return {};
+  const ranked = [...room.players].sort((a, b) => netWorth(b, room) - netWorth(a, room)), out = {}, topDividends = Math.max(...room.players.map(p => p.dividendsTotal || 0));
+  ranked.forEach((p, i) => {
+    const t = track(p), worth = netWorth(p, room), won = i === 0 && ranked.length > 1, got = [], sectors = t.bought.filter(Boolean).length, mine = (room.purchases || []).filter(b => b.name === p.name);
+    if (won) got.push('winner');
+    if (worth >= 1000000) got.push('doubled');
+    if (t.crashes && worth > 500000) got.push('survivor');
+    if (t.splits) got.push('split');
+    if (topDividends >= 50000 && (p.dividendsTotal || 0) === topDividends) got.push('landlord');
+    if (won && sectors === 1) got.push('onestock');
+    if (t.allSix) got.push('collector');
+    if (t.broke && worth > 500000) got.push('allin');
+    if (t.bestRound >= 100000) got.push('biground');
+    if (won && t.places.slice(Math.floor(room.round / 2) - 1, -1).includes(ranked.length)) got.push('comeback');
+    if (won && t.places.length >= 3 && t.places.every(n => n === 1)) got.push('wire');
+    if (won && worth - netWorth(ranked[1], room) < 25000) got.push('photo');
+    if (mine.some(b => b.price <= 50 && room.prices[b.stock] >= 100 && (room.stats?.crashRound[b.stock] || 0) < b.round && p.shares[b.stock] > 0)) got.push('bargain');
+    if (won && !p.isBot && ranked.some(b => b.isBot && b.difficulty === 'hard')) got.push('botslayer');
+    out[p.id] = got;
+  });
+  return out;
+}
+function finishRound(room) {
+  trackRound(room);
+  const moves = room.roundMoves || Array(6).fill(0), stats = room.stats ||= freshStats();
+  moves.forEach((delta, stock) => { if (delta && (!stats.swing || Math.abs(delta) > Math.abs(stats.swing.delta))) stats.swing = { stock, delta, round: room.round }; });
+  room.roundRecap = { round: room.round, moves, events: room.roundEvents || [], rumour: room.rumour?.round === room.round ? { title: room.rumour.title, hint: room.rumour.hint, outcome: room.rumour.outcome } : null, players: Object.fromEntries(room.players.map(p => [p.id, { change: portfolioValue(p, room) - (room.roundStartValues?.[p.id] ?? portfolioValue(p, room)), dividends: p.roundDividends || 0 }])) };
+}
+function roundValues(room) { room.roundMoves = Array(6).fill(0); room.roundEvents = []; for (const p of room.players) p.roundDividends = 0; room.roundStartValues = Object.fromEntries(room.players.map(p=>[p.id,portfolioValue(p,room)])); }
 // Marketwire stories written for each dice result: rollStories[action][sector] -> [title, detail].
 // The headline only narrates the roll; the dice alone move prices and pay dividends.
 const rollStories = {
@@ -162,11 +201,11 @@ function publicState(room) {
   return {
     code: room.code, build: BUILD, revision: room.revision, hostId: room.hostId, phase: room.phase, round: room.round, max: room.max, gameMode: room.gameMode || 'classic',
     turn: room.turn, turnId: room.players[room.turn]?.id ?? null, ownerId: room.ownerId, rollsPerTurn: room.rollsPerTurn || 1, rollsLeft: room.rollsLeft || room.rollsPerTurn || 1, readyIds: room.readyIds || [],
-    prices: room.prices, history: room.history, lastMoves:room.lastMoves||Array(6).fill(0), lastRoll:room.lastRoll||null, headline: room.headline, headlines: room.headlines||[], last: room.last, events: room.events.slice(0, 20), activity: room.activity||[], etfs, etfPrices: etfPrices(room), etfHistory:room.etfHistory||[], tickers,
+    prophetic: !!room.prophetic, mood: room.mood || 'steady', cycle: room.mood === 'cycles' && room.round ? cycleOf(room) : null, rumour: room.rumour && ['setup', 'trade', 'playing'].includes(room.phase) ? { id: room.rumour.id, stock: room.rumour.stock, kind: room.rumour.kind, title: room.rumour.title, hint: room.rumour.hint, round: room.rumour.round } : null, roundRecap: room.phase === 'trade' ? room.roundRecap || null : null, prices: room.prices, history: room.history, lastMoves:room.lastMoves||Array(6).fill(0), lastRoll:room.lastRoll||null, headline: room.headline, headlines: room.headlines||[], last: room.last, events: room.events.slice(0, 20), activity: room.activity||[], etfs, etfPrices: etfPrices(room), etfHistory:room.etfHistory||[], tickers,
     sentiment: (()=>{const moves=(room.headline?.impacts||[]).map(x=>Number(String(x).match(/([+-]\d+)¢/)?.[1]||0));const score=moves.reduce((a,b)=>a+b,0);return {score,label:score>0?'Bullish':score<0?'Bearish':'Neutral'};})(),
     recap: room.phase === 'done' ? gameRecap(room) : null, banter: room.banter || marketBanter(room),
     leaderboard: [...room.players].sort((a,b)=>portfolioValue(b,room)-portfolioValue(a,room)).map((p,i)=>({id:p.id,place:i+1,value:portfolioValue(p,room),cash:p.cash,returns:portfolioValue(p,room)-500000,percent:(portfolioValue(p,room)-500000)/500000*100,roundChange:portfolioValue(p,room)-(room.roundStartValues?.[p.id]??portfolioValue(p,room))})),
-    players: room.players.map(({ id, name, cash, shares, shareBasis, shorts, shortProceeds, assetRealized, options, loanBalance, loanCount, dividendsTotal, etfShares, etfBasis, online, isBot, isLocal, controllerId, difficulty, strategy }) => ({ id, name, cash, shares, shareBasis, shorts, shortProceeds, assetRealized, options, loanBalance, loanCount, dividendsTotal: dividendsTotal || 0, etfShares:etfShares||Array(etfs.length).fill(0), etfBasis:etfBasis||Array(etfs.length).fill(0), online, isBot: !!isBot, isLocal: !!isLocal, controllerId: isLocal ? controllerId : null, difficulty, strategy, ready: shares.some(Boolean)||!!etfShares?.some(Boolean) }))
+    players: room.players.map(({ id, name, cash, shares, shareBasis, shorts, shortProceeds, assetRealized, options, loanBalance, loanCount, dividendsTotal, etfShares, etfBasis, online, droppedAt, isBot, isLocal, controllerId, difficulty, strategy }) => ({ id, name, cash, shares, shareBasis, shorts, shortProceeds, assetRealized, options, loanBalance, loanCount, dividendsTotal: dividendsTotal || 0, etfShares:etfShares||Array(etfs.length).fill(0), etfBasis:etfBasis||Array(etfs.length).fill(0), online, away: isAway({ isBot, online, droppedAt }), isBot: !!isBot, isLocal: !!isLocal, controllerId: isLocal ? controllerId : null, difficulty, strategy, ready: shares.some(Boolean)||!!etfShares?.some(Boolean) }))
   };
 }
 function gameRecap(room) {
@@ -175,18 +214,15 @@ function gameRecap(room) {
   }));
   const sectors = names.map((name, i) => {
     const history = room.history[i] || [room.prices[i]], start = history[0] || 100, current = room.prices[i];
-    return { name, start, current, change: current - start, percent: start ? (current - start) / start * 100 : 0 };
+    const splits = room.stats?.splits[i] || 0, crashed = room.stats?.crashes[i] || 0;
+    return { name, start, current, splits, crashed, crashRound: room.stats?.crashRound[i] || 0, change: current - start, percent: crashed ? -100 : start ? (current * 2 ** splits - start) / start * 100 : 0 };
   }).sort((a,b) => b.percent - a.percent);
-  let biggestMove = null;
-  room.history.forEach((history, stock) => history.slice(1).forEach((price, j) => {
-    const delta = price - history[j];
-    if (!biggestMove || Math.abs(delta) > Math.abs(biggestMove.delta)) biggestMove = { stock: names[stock], delta, from: history[j], to: price };
-  }));
+  const swing = room.stats?.swing, biggestMove = swing ? { stock: names[swing.stock], delta: swing.delta, round: swing.round } : null;
   const bestBuy = [...(room.purchases || [])].map(p => ({
     ...p, current: room.prices[p.stock], gain: room.prices[p.stock] - p.price,
     percent: p.price ? (room.prices[p.stock] - p.price) / p.price * 100 : 0
   })).sort((a,b) => b.percent - a.percent)[0] || null;
-  return { rankings, bestSector: sectors[0], worstSector: sectors.at(-1), biggestMove, bestBuy, headline: room.headline?.title || null };
+  return { accomplishments: accomplishments(room), rankings, bestSector: sectors[0], worstSector: sectors.at(-1), biggestMove, bestBuy, headline: room.headline?.title || null };
 }
 function marketBanter(room) {
   if (room.players.length < 2 || room.phase === 'lobby' || room.phase === 'setup') return 'The market is open. Somebody is already refreshing the leaderboard.';
@@ -226,7 +262,7 @@ function getPlayer(ws, m, allowSeat = false) {
   return [room, player];
 }
 function setSeatsOnline(room, controller, online) {
-  for (const seat of room.players) if (seat.isLocal && seat.controllerId === controller.id) seat.online = online;
+  for (const seat of room.players) if (seat.isLocal && seat.controllerId === controller.id) { seat.online = online; if (!online) seat.droppedAt = Date.now(); }
 }
 function addLocal(ws, m) {
   const [room, owner] = getPlayer(ws, m);
@@ -296,7 +332,7 @@ function attach(ws, room, player, type) {
 function addRoom(ws, m) {
   const name = String(m.name || '').trim().slice(0, 18);
   if (!name) return error(ws, 'Enter your name first.');
-  const room = { code: roomCode(), revision: 0, hostId: '', phase: 'lobby', round: 0, lastMoves:Array(6).fill(0), lastRoll:null, max: [12,20,30].includes(Number(m.rounds)) ? Number(m.rounds) : 12, gameMode: m.gameMode === 'advanced' ? 'advanced' : 'classic', rollsPerTurn: 1, rollsLeft: 1, readyIds: [], turn: 0, prices: Array(6).fill(100), history: Array.from({ length: 6 }, () => [100]), headline: null, headlines: [], last: '', events: [], activity: [], purchases: [], players: [], lastActivity: Date.now() };
+  const room = { code: roomCode(), revision: 0, hostId: '', phase: 'lobby', round: 0, lastMoves:Array(6).fill(0), lastRoll:null, max: [12,20,30].includes(Number(m.rounds)) ? Number(m.rounds) : 12, gameMode: m.gameMode === 'advanced' ? 'advanced' : 'classic', prophetic: m.prophetic === true, mood: Object.hasOwn(MOODS, String(m.mood)) ? String(m.mood) : 'steady', rollsPerTurn: 1, rollsLeft: 1, readyIds: [], turn: 0, prices: Array(6).fill(100), history: Array.from({ length: 6 }, () => [100]), headline: null, headlines: [], last: '', events: [], activity: [], purchases: [], players: [], lastActivity: Date.now() };
   const player = freshPlayer(name, randomUUID()); room.hostId = player.id; room.ownerId = player.id; room.players.push(player); rooms.set(room.code, room);
   attach(ws, room, player, 'created');
 }
@@ -319,8 +355,8 @@ function rematch(ws, m) {
   if (room.phase !== 'done') return error(ws, 'Finish the current game before starting a rematch.');
   room.players = room.players.filter(p => p.isBot || p.id === host.id || p.online);
   room.players.sort((a,b) => a.id === host.id ? -1 : b.id === host.id ? 1 : 0);
-  for (const player of room.players) { player.cash = 500000; player.shares = Array(6).fill(0); player.shareBasis = Array(6).fill(0);player.etfShares=Array(5).fill(0);player.etfBasis=Array(5).fill(0); player.shorts = Array(6).fill(0); player.shortProceeds = Array(6).fill(0); player.assetRealized = Array(6).fill(0); player.options = []; player.loanBalance = 0; player.loanCount = 0; player.dividendsTotal = 0; player.online = player.isBot ? false : player.isLocal ? !!room.players.find(c => c.id === player.controllerId)?.socket : !!player.socket; }
-  room.phase = 'lobby'; room.round = 0; room.turn = 0; room.rollsLeft = room.rollsPerTurn || 1; room.readyIds = []; room.prices = Array(6).fill(100);room.lastMoves=Array(6).fill(0);room.lastRoll=null;
+  for (const player of room.players) { player.track = null; player.cash = 500000; player.shares = Array(6).fill(0); player.shareBasis = Array(6).fill(0);player.etfShares=Array(5).fill(0);player.etfBasis=Array(5).fill(0); player.shorts = Array(6).fill(0); player.shortProceeds = Array(6).fill(0); player.assetRealized = Array(6).fill(0); player.options = []; player.loanBalance = 0; player.loanCount = 0; player.dividendsTotal = 0; player.online = player.isBot ? false : player.isLocal ? !!room.players.find(c => c.id === player.controllerId)?.socket : !!player.socket; }
+  room.phase = 'lobby'; room.round = 0; room.turn = 0; room.rollsLeft = room.rollsPerTurn || 1; room.readyIds = []; room.rumour = null; room.prices = Array(6).fill(100);room.lastMoves=Array(6).fill(0);room.lastRoll=null;
   room.history = Array.from({ length: 6 }, () => [100]);room.lastMoves=Array(6).fill(0);room.lastRoll=null;room.etfHistory=Array.from({length:5},()=>[100]); room.headline = null; room.headlines=[]; room.last = '';
   room.events = []; room.activity=[];room.headlines=[];room.etfHistory=Array.from({length:5},()=>[100]);room.purchases = [];
   log(room, `${host.name} started a rematch. Everyone is back at the opening bell.`);
@@ -331,12 +367,15 @@ function joinRoom(ws, m) {
   const name = String(m.name || '').trim().slice(0, 18);
   if (!room) return error(ws, 'That room code was not found.');
   if (!name) return error(ws, 'Enter your name first.');
+  // Left by accident? The same name takes its own seat back instead of becoming a new player.
+  const mine = room.players.find(p => !p.isBot && !p.isLocal && !p.online && p.name.toLowerCase() === name.toLowerCase());
+  if (mine) { log(room, `${mine.name} is back.`); return attach(ws, room, mine, 'reconnected'); }
   if (room.phase === 'done') return error(ws, 'This game has ended. Ask the host to start a new room.');
   if (room.players.length >= 6) return error(ws, 'This room is full.');
   const player = freshPlayer(name, randomUUID());
   if (['playing', 'trade'].includes(room.phase)) {
     const stock = randomInt(names.length), lotCost = room.prices[stock] * 500;
-    player.shares[stock] = 500; player.shareBasis[stock] = lotCost; player.cash -= lotCost;
+    player.shares[stock] = 500; track(player).bought[stock] = 1; player.shareBasis[stock] = lotCost; player.cash -= lotCost;
     room.purchases.push({ name, stock, shares: 500, price: room.prices[stock], round: room.round });
     activity(room,{kind:'buy',playerId:player.id,playerName:player.name,asset:names[stock],ticker:tickers[stock],quantity:500,price:room.prices[stock],round:room.round});
     log(room, `${name} joined mid-game with 500 ${names[stock]} shares at ${formatMoney(room.prices[stock])} per share.`);
@@ -355,14 +394,14 @@ function buySell(ws, m) {
   if (!['setup', 'trade'].includes(room.phase)) return error(ws, 'Trading is closed right now.');
   if(m.assetType==='etf'){
     const index=Number(m.stock),qty=Number(m.shares),price=etfPrices(room)[index];
-    if(!Number.isInteger(index)||index<0||index>=etfs.length||!Number.isInteger(qty)||!qty||Math.abs(qty)%500||Math.abs(qty)>10000)return error(ws,'Choose a valid ETF order in 500-share lots.');
+    if(!Number.isInteger(index)||index<0||index>=etfs.length||!Number.isInteger(qty)||!qty||Math.abs(qty)%500||Math.abs(qty)>MAX_ORDER)return error(ws,'Choose a valid ETF order in 500-share lots.');
     const cost=price*qty;player.etfShares||=Array(etfs.length).fill(0);player.etfBasis||=Array(etfs.length).fill(0);
     if(qty>0&&player.cash<cost)return error(ws,'Not enough cash for that ETF purchase.');if(qty<0&&player.etfShares[index]<-qty)return error(ws,'You do not own enough ETF shares to sell.');
     if(qty>0)player.etfBasis[index]+=cost;else{const held=player.etfShares[index];player.etfBasis[index]=held<=-qty?0:player.etfBasis[index]*(held+qty)/held}
     player.cash-=cost;player.etfShares[index]+=qty;activity(room,{kind:qty>0?'buy':'sell',playerId:player.id,playerName:player.name,asset:etfs[index].ticker,assetName:etfs[index].name,quantity:Math.abs(qty),price,round:room.round});log(room,`${player.name} ${qty>0?'bought':'sold'} ${Math.abs(qty).toLocaleString()} ${etfs[index].name} shares at ${formatMoney(price)}.`);broadcast(room);send(ws,{type:'notice',message:`${qty>0?'Bought':'Sold'} ${Math.abs(qty).toLocaleString()} ${etfs[index].ticker} at ${formatMoney(price)} per share.`});return;
   }
   const stock = Number(m.stock), qty = Number(m.shares);
-  if (!Number.isInteger(stock) || stock < 0 || stock >= 6 || !Number.isInteger(qty) || qty === 0 || Math.abs(qty) % 500 !== 0 || Math.abs(qty) > 10000) return error(ws, 'That trade is not valid.');
+  if (!Number.isInteger(stock) || stock < 0 || stock >= 6 || !Number.isInteger(qty) || qty === 0 || Math.abs(qty) % 500 !== 0 || Math.abs(qty) > MAX_ORDER) return error(ws, 'That trade is not valid.');
   const cost = qty * room.prices[stock];
   if (qty > 0 && player.cash < cost) return error(ws, 'Not enough cash for that purchase.');
   if (qty < 0 && player.shares[stock] < -qty) return error(ws, 'You do not own enough shares to sell that lot.');
@@ -371,7 +410,7 @@ function buySell(ws, m) {
   player.shareBasis ||= Array(6).fill(0); player.assetRealized ||= Array(6).fill(0);
   if(qty>0) player.shareBasis[stock]+=cost;
   else { const held=player.shares[stock],sold=-qty,basis=player.shareBasis[stock]||0;player.assetRealized[stock]+=(room.prices[stock]*sold)-(held?basis*sold/held:0);player.shareBasis[stock]=held?sold>=held?0:basis*(held-sold)/held:0; }
-  player.cash -= cost; player.shares[stock] += qty;
+  player.cash -= cost; player.shares[stock] += qty; if (qty > 0) track(player).bought[stock] = 1;
   activity(room,{kind:qty>0?'buy':'sell',playerId:player.id,playerName:player.name,asset:names[stock],ticker:tickers[stock],quantity:Math.abs(qty),price:room.prices[stock],round:room.round});
   if (qty > 0) room.purchases.push({ name: player.name, stock, shares: qty, price: room.prices[stock], round: room.round });
   log(room, `${player.name} ${qty > 0 ? 'bought' : 'sold'} ${Math.abs(qty).toLocaleString()} ${names[stock]} shares at ${formatMoney(room.prices[stock])}.`);
@@ -434,42 +473,90 @@ function financialAction(ws, m) {
   broadcast(room);
 }
 function formatMoney(cents) { return '$' + (cents / 100).toFixed(2); }
+// How bold each level is: cash it keeps back, lots it may buy per round, how much of a losing position it sells, most of its money in one sector.
+const BOT_STYLE = { easy: { keep: .4, lots: 3, sell: .34, most: .4 }, normal: { keep: .15, lots: 6, sell: .5, most: .45 }, hard: { keep: .04, lots: 14, sell: 1, most: .5 } };
+const botStyle = bot => BOT_STYLE[bot.difficulty] || BOT_STYLE.normal;
+function botBuy(room, bot, stock, shares) {
+  const price = room.prices[stock], cost = price * shares;
+  if (shares < 500 || bot.cash < cost) return;
+  bot.cash -= cost; bot.shares[stock] += shares; bot.shareBasis[stock] += cost; track(bot).bought[stock] = 1;
+  activity(room, { kind: 'buy', playerId: bot.id, playerName: bot.name, asset: names[stock], ticker: tickers[stock], quantity: shares, price, round: room.round });
+  room.purchases.push({ name: bot.name, stock, shares, price, round: room.round });
+  log(room, `${bot.name} bought ${shares.toLocaleString()} ${names[stock]} shares (${bot.difficulty} ${bot.strategy}).`);
+}
+function botSell(room, bot, stock, shares) {
+  const old = bot.shares[stock], basis = bot.shareBasis[stock] || 0, price = room.prices[stock];
+  if (shares < 500 || old < shares) return;
+  bot.assetRealized[stock] += price * shares - basis * shares / old; bot.shareBasis[stock] = old === shares ? 0 : basis * (old - shares) / old; bot.shares[stock] -= shares; bot.cash += price * shares;
+  activity(room, { kind: 'sell', playerId: bot.id, playerName: bot.name, asset: names[stock], ticker: tickers[stock], quantity: shares, price, round: room.round });
+  log(room, `${bot.name} sold ${shares.toLocaleString()} ${names[stock]} shares (${bot.strategy} strategy).`);
+}
+function botSpend(room, bot, wanted) {
+  const style = botStyle(bot), worth = portfolioValue(bot, room), order = Array(6).fill(0); let cash = bot.cash, lots = style.lots;
+  while (lots > 0) {
+    const open = wanted.filter(stock => cash - room.prices[stock] * 500 >= worth * style.keep && (bot.shares[stock] + order[stock] + 500) * room.prices[stock] <= worth * style.most);
+    if (!open.length) break;
+    const stock = open[randomInt(3) ? 0 : randomInt(open.length)];
+    order[stock] += 500; cash -= room.prices[stock] * 500; lots--;
+  }
+  order.forEach((shares, stock) => { if (shares) botBuy(room, bot, stock, shares); });
+}
 function botOpeningInvestment(room, bot) {
-  const stock = randomInt(names.length), shares = 500, cost = room.prices[stock] * shares;
-  bot.cash -= cost; bot.shares[stock] += shares; bot.shareBasis[stock]+=cost;
-  activity(room,{kind:'buy',playerId:bot.id,playerName:bot.name,asset:names[stock],ticker:tickers[stock],quantity:shares,price:room.prices[stock],round:0});
-  room.purchases.push({ name: bot.name, stock, shares, price: room.prices[stock], round: 0 });
-  log(room, `${bot.name} opened a ${names[stock]} position.`);
+  const first = [0, 1, 2, 3, 4, 5].sort(() => randomInt(3) - 1).slice(0, 3), tip = room.rumour;
+  if (tip && bot.difficulty === 'hard') { const at = first.indexOf(tip.stock); if (at >= 0) first.splice(at, 1); if (tip.kind !== 'down') first.unshift(tip.stock); }
+  botSpend(room, bot, first);
+  if (!isInvested(bot)) botBuy(room, bot, first[0], 500);
 }
 function botTrade(room, bot) {
-  const trends = names.map((_, i) => {
-    const series = room.history[i].slice(-4);
-    return { stock: i, momentum: (series.at(-1) ?? room.prices[i]) - (series[0] ?? room.prices[i]), price: room.prices[i] };
-  });
   if (bot.difficulty === 'easy' && randomInt(4) === 0) return;
-  const weak = bot.strategy === 'value' ? trends.filter(t => t.price >= 140 && bot.shares[t.stock] >= 500).sort((a,b) => b.price - a.price)
-    : bot.strategy === 'contrarian' ? trends.filter(t => t.momentum > 0 && t.price >= 110 && bot.shares[t.stock] >= 500).sort((a,b) => b.momentum - a.momentum)
-    : trends.filter(t => t.momentum < 0 && bot.shares[t.stock] >= 500).sort((a,b) => a.momentum - b.momentum);
-  if (weak.length) {
-    const t = weak[0],old=bot.shares[t.stock],basis=bot.shareBasis[t.stock]||0;bot.assetRealized[t.stock]+=(room.prices[t.stock]*500)-(old?basis*500/old:0);bot.shareBasis[t.stock]=old<=500?0:basis*(old-500)/old;bot.shares[t.stock] -= 500; bot.cash += room.prices[t.stock] * 500;
-    activity(room,{kind:'sell',playerId:bot.id,playerName:bot.name,asset:names[t.stock],ticker:tickers[t.stock],quantity:500,price:room.prices[t.stock],round:room.round});log(room, `${bot.name} sold 500 ${names[t.stock]} shares (${bot.strategy} strategy).`); return;
-  }
-  const picks = trends.filter(t => bot.cash >= room.prices[t.stock] * 500).map(t => ({ ...t,
-    score: bot.strategy === 'value' ? (100 - t.price) + Math.max(-20, t.momentum) * 0.25
-      : bot.strategy === 'contrarian' ? (t.price <= 100 && t.momentum < 0 ? -t.momentum : -1000)
-        : (t.momentum > 0 ? t.momentum * 100 / Math.max(1, t.price) : -1000)
-  })).filter(t => t.score > 0).sort((a,b) => b.score - a.score);
-  if (picks.length) {
-    const t = bot.difficulty === 'easy' && picks.length > 1 ? picks[randomInt(Math.min(2, picks.length))] : picks[0];
-    const lots = bot.difficulty === 'hard' ? 2 : 1, price = room.prices[t.stock];
-    const bought = Math.min(lots, Math.floor(bot.cash / (price * 500)));
-    if (!bought) return;
-    bot.cash -= price * 500 * bought; bot.shares[t.stock] += 500 * bought;bot.shareBasis[t.stock]+=price*500*bought;activity(room,{kind:'buy',playerId:bot.id,playerName:bot.name,asset:names[t.stock],ticker:tickers[t.stock],quantity:500*bought,price,round:room.round});
-    room.purchases.push({ name: bot.name, stock: t.stock, shares: 500 * bought, price, round: room.round });
-    log(room, `${bot.name} bought ${500 * bought} ${names[t.stock]} shares (${bot.difficulty} ${bot.strategy}).`);
-  }
+  const style = botStyle(bot), tip = bot.difficulty === 'hard' ? room.rumour : null;
+  const trends = names.map((_, i) => { const series = room.history[i].slice(-4); return { stock: i, momentum: (series.at(-1) ?? room.prices[i]) - (series[0] ?? room.prices[i]), price: room.prices[i] }; });
+  const held = trends.filter(t => bot.shares[t.stock] >= 500);
+  const weak = (tip?.kind === 'down' && bot.shares[tip.stock] >= 500) ? [trends[tip.stock]]
+    : bot.strategy === 'value' ? held.filter(t => t.price >= 150).sort((a, b) => b.price - a.price)
+    : bot.strategy === 'contrarian' ? held.filter(t => t.momentum > 0 && t.price >= 130).sort((a, b) => b.momentum - a.momentum)
+    : held.filter(t => t.momentum < 0).sort((a, b) => a.momentum - b.momentum);
+  const sold = weak[0]?.stock;
+  if (sold != null) botSell(room, bot, sold, Math.max(500, Math.floor(bot.shares[sold] * style.sell / 500) * 500));
+  const score = t => (bot.strategy === 'value' ? 120 - t.price + (t.price >= 100 ? 30 : 0) : bot.strategy === 'contrarian' ? -t.momentum + (t.price >= 100 ? 10 : 0) : t.momentum + (t.price >= 100 ? 15 : 0)) + (tip?.stock === t.stock ? 60 : 0);
+  // Under 30 cents a crash is close; only the easy bots walk into that.
+  const wanted = trends.filter(t => t.stock !== sold && !(tip?.kind === 'down' && tip.stock === t.stock) && (t.price >= 30 || bot.difficulty === 'easy')).sort((a, b) => score(b) - score(a)).slice(0, 3).map(t => t.stock);
+  if (bot.difficulty === 'easy' && wanted.length > 1 && randomInt(2)) wanted.reverse();
+  botSpend(room, bot, wanted);
 }
 // Narrate the dice result as a Marketwire story. Headlines never move prices on their own.
+const rumourStories = {
+  up: [['Chip makers seen buying a very large cake', 'Engineers overheard saying the word "breakthrough" on purpose'], ['A whale was spotted warming up', 'Coin conference sells out, twice'], ['Realtors have started smiling again', 'Three cranes ordered, no building named'], ['Pentagon asks for a bigger shopping cart', 'Radar maker hires a second night shift'], ['Budget office caught whistling', 'Treasury orders the good pens'], ['Lab staff told to keep Friday free for a party', 'Trial results due, and the scientists are high-fiving']],
+  down: [['Data center smells faintly of smoke', 'Robot asks for a lawyer'], ['Exchange founder books a one-way flight', 'Hardware wallet found in a washing machine'], ['Mortgage rates seen climbing the stairs', 'Tenants discover how to read a lease'], ['Auditors ask to see the $900 screwdriver', 'Peace talks going suspiciously well'], ['Shutdown clock found, already ticking', 'Senator promises to "just read one quick thing"'], ['Side effects now include side effects', 'Regulators ask a drug maker to sit down first']],
+  dividend: [['AI giant finds spare billions behind the server rack', 'Chatbot offers shareholders a treat'], ['Miners discuss sharing for the first time', 'Coin treasury counts its coins'], ['Landlords seen licking envelopes', 'Rent day comes early for shareholders'], ['Contractor has money left over, confused', 'Defense firm orders ten thousand thank-you cards'], ['Government finds a surplus, checks it twice', 'Bond office warms up the printer'], ['Drug maker clears out the piggy bank', 'Pharmacy chain practices writing checks']]
+};
+const rumourHints = { up: 'may rise', down: 'may fall', dividend: 'may pay dividends' };
+function newRumour(room) {
+  if (!room.prophetic) { room.rumour = null; return; }
+  const payers = names.map((_, i) => i).filter(i => room.prices[i] >= 100), kind = ['up', 'up', 'down', 'down', 'dividend'][randomInt(5)];
+  const stock = kind === 'dividend' && payers.length ? payers[randomInt(payers.length)] : randomInt(names.length), finalKind = kind === 'dividend' && !payers.length ? 'up' : kind;
+  const pool = rumourStories[finalKind][stock];
+  room.rumour = { id: randomUUID(), stock, kind: finalKind, title: pool[randomInt(pool.length)], hint: `${names[stock]} ${rumourHints[finalKind]}`, round: room.round + 1, real: randomInt(10) < 8, hits: 0, outcome: null };
+}
+// A true rumour loads some of the dice next round: more often when few rolls are left to prove it, less in a long round.
+// How the market leans: chances in percent of a sector going up or down on a roll; the rest pays dividends. Amounts are the six sides of the amount die.
+const MOODS = { steady: { up: 36, down: 32 }, balanced: { up: 33, down: 33 }, bull: { up: 43, down: 25 }, bear: { up: 21, down: 50 }, wild: { up: 36, down: 40, amounts: [4, 5, 6, 5, 6, 6] }, cycles: null };
+const cycleOf = room => Math.floor((Math.max(1, room.round) - 1) / 3) % 2 ? 'bear' : 'bull';
+function moodDice(room) {
+  const mood = room.mood === 'cycles' ? MOODS[cycleOf(room)] : MOODS[room.mood] || MOODS.steady, n = randomInt(100), side = randomInt(2);
+  return [randomInt(1, 7), (n < mood.up ? 1 : n < mood.up + mood.down ? 3 : 5) + side, mood.amounts ? mood.amounts[randomInt(6)] : randomInt(1, 7)];
+}
+function rumourDice(room, dice) {
+  const m = room.rumour; if (!m?.real || m.round !== room.round) return dice;
+  const rolls = room.players.length * (room.rollsPerTurn || 1), chance = Math.min(.55, Math.max(.07, 1 - .2 ** (1 / rolls)));
+  if (randomInt(1000) >= chance * 1000) return dice;
+  return [m.stock + 1, { up: [1, 2], down: [3, 4], dividend: [5, 6] }[m.kind][randomInt(2)], dice[2]];
+}
+function settleRumour(room) {
+  const m = room.rumour; if (!m || m.round !== room.round || m.outcome) return;
+  const move = (room.roundMoves || [])[m.stock] || 0, crashed = (room.roundEvents || []).some(e => e.stock === m.stock && e.kind === 'crash');
+  m.outcome = (m.kind === 'dividend' ? m.hits > 0 : m.kind === 'up' ? move > 0 && !crashed : move < 0 || crashed) ? 'true' : 'false';
+}
 function rollHeadline(room, rolledBy, roll) {
   const { stock, action, amount, priceBefore, priceAfter, split, crash, paid } = roll;
   const name = names[stock], upper = name.toUpperCase();
@@ -536,38 +623,45 @@ function maintainShortMargin(room) {
   }
 }
 function resolveRoll(room, player) {
-  const dice = [randomInt(1,7),randomInt(1,7),randomInt(1,7)];
+  const dice = rumourDice(room, moodDice(room));
   const stock = dice[0]-1, action = dice[1]<=2?'up':dice[1]<=4?'down':'dividend', amount = [5,5,10,10,20,20][dice[2]-1];
   const stockName = names[stock], priceBefore = room.prices[stock];
   room.lastMoves = Array(6).fill(0); room.lastRoll = null;
   let dividends=[], paid = 0, split = false, crash = false;
+  if (action === 'dividend' && room.rumour?.round === room.round && room.rumour.stock === stock && priceBefore >= 100) room.rumour.hits++;
   if (action === 'dividend') {
-    if (room.prices[stock] >= 100) for (const p of room.players) { const dividend = p.shares[stock] * amount; p.cash += dividend; p.dividendsTotal = (p.dividendsTotal || 0) + dividend; p.assetRealized ||= Array(6).fill(0);p.assetRealized[stock]+=dividend;paid += dividend;dividends.push({playerId:p.id,playerName:p.name,amount:dividend});if(dividend>0)activity(room,{kind:'dividend',playerId:p.id,playerName:p.name,asset:stockName,quantity:amount,price:dividend,round:room.round}); }
+    if (room.prices[stock] >= 100) for (const p of room.players) { const dividend = p.shares[stock] * amount; p.cash += dividend; p.dividendsTotal = (p.dividendsTotal || 0) + dividend; p.roundDividends = (p.roundDividends || 0) + dividend; p.assetRealized ||= Array(6).fill(0);p.assetRealized[stock]+=dividend;paid += dividend;dividends.push({playerId:p.id,playerName:p.name,amount:dividend});if(dividend>0)activity(room,{kind:'dividend',playerId:p.id,playerName:p.name,asset:stockName,quantity:amount,price:dividend,round:room.round}); }
     room.last = room.prices[stock] >= 100 ? `${stockName} paid ${amount}¢ per share · ${formatMoney(paid)} total dividends.` : `${stockName} dividend declared at ${amount}¢ per share · price below par, no payout.`;
     log(room, room.last);
   } else {
     const old = room.prices[stock], priceDelta = action === 'up' ? amount : -amount; room.prices[stock] += priceDelta; room.lastMoves[stock] += priceDelta;
     let event = `${stockName} ${action} ${amount}¢: ${formatMoney(old)} → ${formatMoney(room.prices[stock])}`;
-    if (room.prices[stock] >= 200) { for (const p of room.players) { p.shares[stock] *= 2; p.shorts ||= Array(6).fill(0);p.shortProceeds ||= Array(6).fill(0); p.shorts[stock] *= 2; for(const option of p.options||[])if(option.stock===stock){option.strike=Math.round(option.strike/2);option.contracts*=2} } room.prices[stock] = 100; split = true; event += ' · split; holdings doubled and price reset to par.'; }
-    else if (room.prices[stock] <= 0) { for (const p of room.players) { p.assetRealized ||= Array(6).fill(0);p.assetRealized[stock]-=p.shareBasis?.[stock]||0;p.shareBasis ||= Array(6).fill(0);p.shareBasis[stock]=0;p.shares[stock] = 0; p.shorts ||= Array(6).fill(0);p.shortProceeds ||= Array(6).fill(0);p.assetRealized[stock]+=p.shortProceeds[stock]||0;p.shorts[stock]=0;p.shortProceeds[stock]=0;p.options=(p.options||[]).filter(option=>{if(option.stock!==stock)return true;const payout=option.type==='put'?option.strike*OPTION_MULTIPLIER*option.contracts:0;p.cash+=payout;p.assetRealized[stock]+=payout-(option.premiumTotal??option.premium*option.contracts);log(room,`${p.name}'s ${option.type.toUpperCase()} on ${names[stock]} settled on the crash${payout?` · paid ${formatMoney(payout)}`:' worthless'}.`);return false}) } room.prices[stock] = 100; crash = true; event += ' · crash; shares wiped out and price reset to par.'; }
+    if (room.prices[stock] >= 200) { for (const p of room.players) { if (p.shares[stock]) track(p).splits++; p.shares[stock] *= 2; p.shorts ||= Array(6).fill(0);p.shortProceeds ||= Array(6).fill(0); p.shorts[stock] *= 2; for(const option of p.options||[])if(option.stock===stock){option.strike=Math.round(option.strike/2);option.contracts*=2} } room.prices[stock] = 100; split = true; event += ' · split; holdings doubled and price reset to par.'; }
+    else if (room.prices[stock] <= 0) { for (const p of room.players) { if (p.shares[stock]) track(p).crashes++; p.assetRealized ||= Array(6).fill(0);p.assetRealized[stock]-=p.shareBasis?.[stock]||0;p.shareBasis ||= Array(6).fill(0);p.shareBasis[stock]=0;p.shares[stock] = 0; p.shorts ||= Array(6).fill(0);p.shortProceeds ||= Array(6).fill(0);p.assetRealized[stock]+=p.shortProceeds[stock]||0;p.shorts[stock]=0;p.shortProceeds[stock]=0;p.options=(p.options||[]).filter(option=>{if(option.stock!==stock)return true;const payout=option.type==='put'?option.strike*OPTION_MULTIPLIER*option.contracts:0;p.cash+=payout;p.assetRealized[stock]+=payout-(option.premiumTotal??option.premium*option.contracts);log(room,`${p.name}'s ${option.type.toUpperCase()} on ${names[stock]} settled on the crash${payout?` · paid ${formatMoney(payout)}`:' worthless'}.`);return false}) } room.prices[stock] = 100; crash = true; event += ' · crash; shares wiped out and price reset to par.'; }
     room.last = event; log(room, event);
+  }
+  if (action !== 'dividend') {
+    (room.roundMoves ||= Array(6).fill(0))[stock] += action === 'up' ? amount : -amount;
+    const stats = room.stats ||= freshStats();
+    if (split) { stats.splits[stock]++; (room.roundEvents ||= []).push({ stock, kind: 'split' }); }
+    if (crash) { stats.crashes[stock]++; stats.crashRound[stock] = room.round; (room.roundEvents ||= []).push({ stock, kind: 'crash' }); }
   }
   const rollSummary = room.last, dicePriceAfter = room.prices[stock];
   const rollsLeft = (room.rollsLeft || room.rollsPerTurn || 1) - 1;
   if (rollsLeft > 0) room.rollsLeft = rollsLeft;
   else { room.turn++; room.rollsLeft = room.rollsPerTurn || 1; }
   rollHeadline(room, player, { stock, action, amount, priceBefore, priceAfter: room.prices[stock], split, crash, paid });
-  room.lastRoll = { id:randomUUID(), rollerId:player.id, rollerName:player.name, dice, stock, action, amount, priceBefore, dicePriceAfter, priceAfter:room.prices[stock], message:rollSummary, dividends, headline:room.headline?.title||'' };
+  room.lastRoll = { id:randomUUID(), rollerId:player.id, rollerName:player.name, dice, stock, action, amount, priceBefore, dicePriceAfter, priceAfter:room.prices[stock], split, crash, message:rollSummary, dividends, headline:room.headline?.title||'' };
   recordHistory(room);
   if (room.turn >= room.players.length) {
-    room.turn = 0;
+    room.turn = 0; settleRumour(room); finishRound(room);
     if(room.gameMode==='advanced'){chargeLoanInterest(room);settleOptions(room);maintainShortMargin(room)}
     if (room.round >= room.max) {
       settleOptions(room,true);
       room.phase = 'done'; room.players.sort((a,b) => netWorth(b, room) - netWorth(a, room));
       room.last = 'Closing bell! Final portfolios are ranked.'; log(room, room.last);
     } else {
-      room.phase = 'trade'; room.readyIds = []; room.last += ' Trading is now open. Ready up when you are done trading.';
+      room.phase = 'trade'; room.readyIds = []; room.last += ' Trading is now open. Ready up when you are done trading.'; newRumour(room);
       for (const bot of room.players.filter(p => p.isBot)) botTrade(room, bot);
     }
   }
@@ -578,7 +672,7 @@ function resolveRoll(room, player) {
 function scheduleBotTurn(room) {
   if (room.botScheduled || room.phase !== 'playing' || !room.players[room.turn]?.isBot) return;
   room.botScheduled = true;
-  setTimeout(() => playBotTurn(room), 850);
+  setTimeout(() => playBotTurn(room), (room.rollsPerTurn || 1) > 7 ? 700 : 1300);   // slow enough to follow; long turns go faster
 }
 function playBotTurn(room) {
   if (room.phase !== 'playing') { room.botScheduled = false; return; }
@@ -589,8 +683,8 @@ function playBotTurn(room) {
     if (room.phase === 'playing' && room.players[room.turn]?.id === bot.id) {
       room.botScheduled = false;
       resolveRoll(room, bot);
-    } else room.botScheduled = false;
-  }, 500);
+    } else { room.botScheduled = false; scheduleBotTurn(room); }   // the turn moved on meanwhile: never leave the next bot waiting
+  }, (room.rollsPerTurn || 1) > 7 ? 500 : 900);
 }
 function startNextRound(room) {
   room.round++; room.turn = 0; room.rollsLeft = room.rollsPerTurn || 1; room.readyIds = []; room.phase = 'playing';
@@ -601,6 +695,7 @@ function startNextRound(room) {
 }
 function isInvested(p) { return p.shares.some(Boolean) || !!p.etfShares?.some(Boolean); }
 function openMarket(room) {
+  room.stats = freshStats(); room.roundRecap = null;
   room.phase = 'playing'; room.round = 1; room.turn = 0; room.rollsLeft = room.rollsPerTurn || 1; room.readyIds = []; roundValues(room);
   room.last = 'Opening bell! Everyone is invested.'; log(room, 'The opening bell rang. The first player is up.');
   broadcast(room);
@@ -608,10 +703,11 @@ function openMarket(room) {
 }
 // Bots and offline players never block the round; every online human must ready up
 // (and during opening buys, must own at least one lot).
+function isAway(p) { return !p.isBot && !p.online && Date.now() - (p.droppedAt || 0) < DROP_GRACE_MS; }
 function startRoundIfAllReady(room) {
   if (!['setup', 'trade'].includes(room.phase)) return false;
   const ready = room.readyIds || [];
-  const waiting = room.players.filter(p => !p.isBot && p.online && (!ready.includes(p.id) || (room.phase === 'setup' && !isInvested(p))));
+  const waiting = room.players.filter(p => !p.isBot && (p.online || isAway(p)) && (!ready.includes(p.id) || (room.phase === 'setup' && !isInvested(p))));
   const anyoneReady = ready.some(id => room.players.some(p => p.id === id && p.online));
   if (waiting.length || !anyoneReady) return false;
   if (room.phase === 'setup') openMarket(room); else startNextRound(room);
@@ -621,7 +717,7 @@ function roll(ws, m) {
   const [room, player] = getPlayer(ws, m, true); if (!room || !player) return error(ws, 'Join a room first.');
   if (room.phase !== 'playing') return error(ws, 'The market is not taking rolls right now.');
   const currentPlayer = room.players[room.turn];
-  if (currentPlayer?.id !== player.id && !(player.id === room.hostId && currentPlayer && !currentPlayer.online)) return error(ws, 'Wait for your turn.');
+  if (currentPlayer?.id !== player.id && !(player.id === room.hostId && currentPlayer && !currentPlayer.isBot && !currentPlayer.online)) return error(ws, 'Wait for your turn.');   // bots roll for themselves
   // One roll per click: ignore repeat taps that arrive while the last dice are still landing.
   const now = Date.now();
   if (now - (room.lastRollAt || 0) < ROLL_COOLDOWN_MS) return;
@@ -643,7 +739,7 @@ function handle(ws, m) {
     if (!room || !player || room.hostId !== player.id) return error(ws, 'Only the room host can start the game.');
     if (room.phase !== 'lobby') return error(ws, 'The game has already started.');
     if (room.players.length < 2) return error(ws, 'At least two players are needed.');
-    room.phase = 'setup'; room.readyIds = []; log(room, 'The host opened the market for opening investments. Buy, then ready up.');
+    room.phase = 'setup'; newRumour(room); room.readyIds = []; log(room, 'The host opened the market for opening investments. Buy, then ready up.');
     for (const bot of room.players.filter(p => p.isBot)) botOpeningInvestment(room, bot);
     broadcast(room); return;
   }
@@ -656,6 +752,8 @@ function handle(ws, m) {
     if (room.phase !== 'lobby') return error(ws, 'Settings are locked once the game starts.');
     const rolls = m.rollsPerTurn == null ? null : Number(m.rollsPerTurn);
     const rounds = m.rounds == null ? null : Number(m.rounds);
+    if (typeof m.mood === 'string') { if (!Object.hasOwn(MOODS, m.mood)) return error(ws, 'Choose one of the market modes.'); room.mood = m.mood; if (rolls === null && rounds === null) return broadcast(room); }
+    if (typeof m.prophetic === 'boolean') { room.prophetic = m.prophetic; log(room, m.prophetic ? 'Prophetic headlines are on: the news hints at what may move next.' : 'Prophetic headlines are off.'); if (rolls === null && rounds === null) return broadcast(room); }
     if (rolls === null && rounds === null) return error(ws, 'Choose a setting to change.');
     if (rolls !== null && !ROLL_CHOICES.includes(rolls)) return error(ws, 'Choose 1, 3, 5, 7, 10 or 20 rolls per turn.');
     if (rounds !== null && !ROUND_CHOICES.includes(rounds)) return error(ws, 'Choose a 12, 20 or 30 round game.');
@@ -702,7 +800,8 @@ wss.on('connection', ws => {
   ws.on('close', () => {
     const room = ws.room, player = room?.players.find(p => p.id === ws.playerId);
     if (player?.socket === ws) {
-      player.online = false; player.socket = null; setSeatsOnline(room, player, false);
+      player.online = false; player.socket = null; player.droppedAt = Date.now(); setSeatsOnline(room, player, false);
+      setTimeout(() => { if (!player.online && rooms.get(room.code) === room && !startRoundIfAllReady(room)) broadcast(room); }, DROP_GRACE_MS + 100).unref();
       if (room.hostId === player.id) scheduleHostHandoff(room, player);
       if (!startRoundIfAllReady(room)) broadcast(room);
     }
